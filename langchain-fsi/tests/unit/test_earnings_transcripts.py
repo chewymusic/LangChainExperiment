@@ -70,19 +70,21 @@ in several key markets.</p>
 
 @pytest.fixture
 def mock_responses():
-    with patch("langchain_fsi.document_loaders.earnings_transcripts.requests") as mock_req:
+    with (
+        patch("langchain_fsi.document_loaders.earnings_transcripts.requests") as mock_req,
+        patch("langchain_fsi._edgar_utils.requests", mock_req),
+        patch("langchain_fsi._edgar_utils.time.sleep"),
+    ):
         yield mock_req
 
 
 @pytest.fixture
 def loader():
-    l = EarningsCallTranscriptLoader(
+    return EarningsCallTranscriptLoader(
         ticker="AAPL",
         num_transcripts=1,
         user_agent="test/1.0 test@test.com",
     )
-    l._rate_limit = lambda: None
-    return l
 
 
 # ------------------------------------------------------------------
@@ -197,7 +199,7 @@ class TestLazyLoad:
             num_transcripts=1,
             segment_transcripts=True,
         )
-        loader._rate_limit = lambda: None
+
 
         docs = list(loader.lazy_load())
         assert len(docs) >= 1
@@ -224,7 +226,7 @@ class TestLazyLoad:
             num_transcripts=1,
             segment_transcripts=False,
         )
-        loader._rate_limit = lambda: None
+
 
         docs = list(loader.lazy_load())
         assert len(docs) == 1
@@ -250,7 +252,7 @@ class TestLazyLoad:
         mock_responses.get.side_effect = [tickers_resp, submissions_resp]
 
         loader = EarningsCallTranscriptLoader(ticker="AAPL")
-        loader._rate_limit = lambda: None
+
 
         docs = list(loader.lazy_load())
         assert len(docs) == 0

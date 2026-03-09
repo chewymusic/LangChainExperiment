@@ -88,8 +88,6 @@ class TestInputValidation:
             name="Test Corp",
             entity_type="entity",
             country="US",
-            address="123 Main St",
-            id_number="EIN-123456",
             min_score=90,
         )
         assert inp.entity_type == "entity"

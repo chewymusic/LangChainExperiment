@@ -27,7 +27,7 @@ Example:
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Type
+from typing import Any, Dict, List, Optional
 
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseLanguageModel
@@ -223,6 +223,7 @@ class RegulatoryComplianceChain:
         self.vectorstore = vectorstore
         self.num_documents = num_documents
         self.include_sources = include_sources
+        self._query_chain = RETRIEVAL_QUERY_TEMPLATE | self.llm | StrOutputParser()
         self._chain = self._build_chain()
 
     def _build_chain(self) -> Runnable:
@@ -266,8 +267,7 @@ class RegulatoryComplianceChain:
 
         try:
             # Generate optimized search query
-            query_chain = RETRIEVAL_QUERY_TEMPLATE | self.llm | StrOutputParser()
-            search_query = query_chain.invoke({"business_action": business_action})
+            search_query = self._query_chain.invoke({"business_action": business_action})
 
             # Retrieve documents
             docs = self.vectorstore.similarity_search(

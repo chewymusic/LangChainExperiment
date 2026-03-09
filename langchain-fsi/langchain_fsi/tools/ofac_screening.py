@@ -18,7 +18,7 @@ from __future__ import annotations
 import difflib
 import logging
 import re
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import Any, Dict, List, Optional, Type
 
 import aiohttp
 import requests
@@ -29,12 +29,6 @@ logger = logging.getLogger(__name__)
 
 # OFAC SDN API endpoint
 OFAC_SDN_API_URL = "https://api.ofac-api.com/v4/search"
-# Alternative: Treasury Sanctions List Service
-TREASURY_SDN_URL = "https://sanctionslistservice.ofac.treas.gov/api"
-# Fallback: consolidated XML
-OFAC_SDN_CSV_URL = (
-    "https://www.treasury.gov/ofac/downloads/sdn.csv"
-)
 
 # Minimum score for fuzzy match to be considered a potential hit
 DEFAULT_MIN_SCORE = 80
@@ -52,14 +46,6 @@ class OFACScreeningInput(BaseModel):
     country: str = Field(
         default="",
         description="Optional country filter (ISO 2-letter code or full name).",
-    )
-    address: str = Field(
-        default="",
-        description="Optional address for more precise matching.",
-    )
-    id_number: str = Field(
-        default="",
-        description="Optional ID number (passport, tax ID, etc.) for matching.",
     )
     min_score: int = Field(
         default=DEFAULT_MIN_SCORE,
@@ -405,37 +391,19 @@ class OFACSanctionsScreeningTool(BaseTool):
     # LangChain Tool interface
     # ------------------------------------------------------------------
 
-    def _run(
-        self,
-        name: str,
-        entity_type: str = "individual",
-        country: str = "",
-        address: str = "",
-        id_number: str = "",
-        min_score: int = DEFAULT_MIN_SCORE,
+    def _build_result(
+        self, name: str, entity_type: str, matches: List[SDNMatch],
     ) -> str:
-        """Run OFAC sanctions screening.
+        """Build the screening result and return notes.
 
         Args:
-            name: Name to screen.
-            entity_type: Entity type.
-            country: Country filter.
-            address: Optional address.
-            id_number: Optional ID number.
-            min_score: Minimum match score.
+            name: Queried name.
+            entity_type: Queried entity type.
+            matches: List of SDN matches.
 
         Returns:
-            JSON-formatted string with screening results.
+            Human-readable screening notes.
         """
-        if self.use_local_list or not self.api_key:
-            matches = self._screen_locally(name, entity_type, country, min_score)
-        else:
-            try:
-                matches = self._screen_via_api(name, entity_type, country, min_score)
-            except requests.RequestException as e:
-                logger.warning("API call failed, falling back to local: %s", e)
-                matches = self._screen_locally(name, entity_type, country, min_score)
-
         strong_matches = sum(
             1 for m in matches if m.match_score >= self.strong_match_threshold
         )
@@ -450,16 +418,42 @@ class OFACSanctionsScreeningTool(BaseTool):
             matches=matches,
         )
         result.screening_notes = self._generate_notes(result)
-
         return result.screening_notes
+
+    def _run(
+        self,
+        name: str,
+        entity_type: str = "individual",
+        country: str = "",
+        min_score: int = DEFAULT_MIN_SCORE,
+    ) -> str:
+        """Run OFAC sanctions screening.
+
+        Args:
+            name: Name to screen.
+            entity_type: Entity type.
+            country: Country filter.
+            min_score: Minimum match score.
+
+        Returns:
+            Human-readable string with screening results.
+        """
+        if self.use_local_list or not self.api_key:
+            matches = self._screen_locally(name, entity_type, country, min_score)
+        else:
+            try:
+                matches = self._screen_via_api(name, entity_type, country, min_score)
+            except requests.RequestException as e:
+                logger.warning("API call failed, falling back to local: %s", e)
+                matches = self._screen_locally(name, entity_type, country, min_score)
+
+        return self._build_result(name, entity_type, matches)
 
     async def _arun(
         self,
         name: str,
         entity_type: str = "individual",
         country: str = "",
-        address: str = "",
-        id_number: str = "",
         min_score: int = DEFAULT_MIN_SCORE,
     ) -> str:
         """Async run OFAC sanctions screening.
@@ -468,12 +462,10 @@ class OFACSanctionsScreeningTool(BaseTool):
             name: Name to screen.
             entity_type: Entity type.
             country: Country filter.
-            address: Optional address.
-            id_number: Optional ID number.
             min_score: Minimum match score.
 
         Returns:
-            JSON-formatted string with screening results.
+            Human-readable string with screening results.
         """
         if self.use_local_list or not self.api_key:
             matches = self._screen_locally(name, entity_type, country, min_score)
@@ -510,6 +502,20 @@ class OFACSanctionsScreeningTool(BaseTool):
                                         hit.get("programs", [""])[0]
                                         if hit.get("programs") else ""
                                     ),
+                                    title=hit.get("title", ""),
+                                    remarks=hit.get("remarks", ""),
+                                    addresses=[
+                                        a.get("address", "")
+                                        for a in hit.get("addresses", [])
+                                    ],
+                                    aliases=[
+                                        a.get("name", "")
+                                        for a in hit.get("akas", [])
+                                    ],
+                                    ids=[
+                                        f"{i.get('type', '')}: {i.get('number', '')}"
+                                        for i in hit.get("ids", [])
+                                    ],
                                     country=hit.get("country", ""),
                                 )
                             )
@@ -517,19 +523,4 @@ class OFACSanctionsScreeningTool(BaseTool):
                 logger.warning("Async API call failed, using local: %s", e)
                 matches = self._screen_locally(name, entity_type, country, min_score)
 
-        strong_matches = sum(
-            1 for m in matches if m.match_score >= self.strong_match_threshold
-        )
-        risk_level = self._assess_risk(matches)
-
-        result = OFACScreeningResult(
-            query_name=name,
-            query_entity_type=entity_type,
-            total_matches=len(matches),
-            strong_matches=strong_matches,
-            risk_level=risk_level,
-            matches=matches,
-        )
-        result.screening_notes = self._generate_notes(result)
-
-        return result.screening_notes
+        return self._build_result(name, entity_type, matches)

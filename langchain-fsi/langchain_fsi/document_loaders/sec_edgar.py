@@ -32,10 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
-from xml.etree import ElementTree as ET
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 import aiohttp
 import requests
@@ -44,17 +41,20 @@ from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
 from pydantic import BaseModel, Field
 
+from langchain_fsi._edgar_utils import (
+    EDGAR_ARCHIVES_URL,
+    EDGAR_XBRL_URL,
+    SEC_RATE_LIMIT_DELAY,
+    build_filing_url,
+    build_headers,
+    clean_html,
+    fetch_submissions,
+    resolve_cik,
+    sec_rate_limit,
+    validate_sec_identifier,
+)
+
 logger = logging.getLogger(__name__)
-
-# SEC EDGAR API constants
-EDGAR_BASE_URL = "https://efts.sec.gov/LATEST"
-EDGAR_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data"
-EDGAR_COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
-EDGAR_SUBMISSIONS_URL = "https://data.sec.gov/submissions"
-EDGAR_XBRL_URL = "https://data.sec.gov/api/xbrl"
-
-# Rate limiting: SEC requires max 10 requests/second
-SEC_RATE_LIMIT_DELAY = 0.12  # ~8 req/s to stay safely under limit
 
 VALID_FILING_TYPES = frozenset({
     "10-K", "10-Q", "8-K", "DEF 14A", "S-1", "S-3",
@@ -147,10 +147,7 @@ class SECEdgarLoader(BaseLoader):
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
     ) -> None:
-        if not any([ticker, cik, company_name]):
-            raise ValueError(
-                "At least one of 'ticker', 'cik', or 'company_name' must be provided."
-            )
+        validate_sec_identifier(ticker, cik, company_name)
         self.ticker = ticker
         self.cik = cik
         self.company_name = company_name
@@ -164,18 +161,7 @@ class SECEdgarLoader(BaseLoader):
 
     def _headers(self) -> Dict[str, str]:
         """Build HTTP headers with required User-Agent."""
-        return {
-            "User-Agent": self.user_agent,
-            "Accept": "application/json",
-        }
-
-    def _rate_limit(self) -> None:
-        """Sleep to respect SEC rate limits."""
-        time.sleep(SEC_RATE_LIMIT_DELAY)
-
-    # ------------------------------------------------------------------
-    # CIK / ticker resolution
-    # ------------------------------------------------------------------
+        return build_headers(self.user_agent)
 
     def _resolve_cik(self) -> str:
         """Resolve the CIK number from ticker or company name.
@@ -186,69 +172,13 @@ class SECEdgarLoader(BaseLoader):
         Raises:
             ValueError: If the identifier cannot be resolved.
         """
-        if self.cik:
-            return self.cik.lstrip("0").zfill(10)
-
-        if self.ticker:
-            return self._cik_from_ticker(self.ticker)
-
-        if self.company_name:
-            return self._cik_from_company_name(self.company_name)
-
-        raise ValueError("No valid identifier to resolve CIK.")
-
-    def _cik_from_ticker(self, ticker: str) -> str:
-        """Look up CIK by ticker using the SEC company tickers JSON.
-
-        Args:
-            ticker: Stock ticker symbol.
-
-        Returns:
-            Zero-padded CIK string.
-
-        Raises:
-            ValueError: If ticker not found.
-        """
-        self._rate_limit()
-        resp = requests.get(EDGAR_COMPANY_TICKERS_URL, headers=self._headers(), timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-
-        ticker_upper = ticker.upper()
-        for entry in data.values():
-            if entry.get("ticker", "").upper() == ticker_upper:
-                return str(entry["cik_str"]).zfill(10)
-
-        raise ValueError(f"Ticker '{ticker}' not found in SEC company tickers.")
-
-    def _cik_from_company_name(self, name: str) -> str:
-        """Search EDGAR full-text search for a company name and return CIK.
-
-        Args:
-            name: Company name to search for.
-
-        Returns:
-            Zero-padded CIK string.
-
-        Raises:
-            ValueError: If no match found.
-        """
-        self._rate_limit()
-        params = {"q": name, "dateRange": "custom", "forms": self.filing_type}
-        resp = requests.get(
-            f"{EDGAR_BASE_URL}/search-index",
-            params=params,
-            headers=self._headers(),
-            timeout=30,
+        return resolve_cik(
+            ticker=self.ticker,
+            cik=self.cik,
+            company_name=self.company_name,
+            user_agent=self.user_agent,
+            filing_type=self.filing_type,
         )
-        resp.raise_for_status()
-        data = resp.json()
-        hits = data.get("hits", {}).get("hits", [])
-        if not hits:
-            raise ValueError(f"No EDGAR results found for company name '{name}'.")
-
-        cik = str(hits[0]["_source"].get("entity_id", "")).zfill(10)
-        return cik
 
     # ------------------------------------------------------------------
     # Filing index retrieval
@@ -263,11 +193,7 @@ class SECEdgarLoader(BaseLoader):
         Returns:
             A list of :class:`FilingMetadata` objects.
         """
-        self._rate_limit()
-        url = f"{EDGAR_SUBMISSIONS_URL}/CIK{cik}.json"
-        resp = requests.get(url, headers=self._headers(), timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
+        data = fetch_submissions(cik, self.user_agent)
 
         company_name = data.get("name", "")
         tickers = data.get("tickers", [])
@@ -298,10 +224,7 @@ class SECEdgarLoader(BaseLoader):
             primary_doc = primary_docs[i] if i < len(primary_docs) else ""
             period = periods[i] if i < len(periods) else ""
 
-            doc_url = (
-                f"{EDGAR_ARCHIVES_URL}/{cik.lstrip('0')}"
-                f"/{accession_no_dash}/{primary_doc}"
-            )
+            doc_url = build_filing_url(cik, accession, primary_doc)
             index_url = (
                 f"{EDGAR_ARCHIVES_URL}/{cik.lstrip('0')}"
                 f"/{accession_no_dash}/{accession}-index.htm"
@@ -342,7 +265,7 @@ class SECEdgarLoader(BaseLoader):
         Returns:
             Cleaned text content of the filing.
         """
-        self._rate_limit()
+        sec_rate_limit()
         headers = {**self._headers(), "Accept": "text/html,application/xhtml+xml,*/*"}
         resp = requests.get(meta.primary_document_url, headers=headers, timeout=60)
         resp.raise_for_status()
@@ -351,35 +274,9 @@ class SECEdgarLoader(BaseLoader):
         raw = resp.text
 
         if "html" in content_type or raw.strip().startswith("<"):
-            return self._clean_html(raw)
+            return clean_html(raw)
 
         return raw
-
-    @staticmethod
-    def _clean_html(html: str) -> str:
-        """Strip HTML tags and normalize whitespace.
-
-        Args:
-            html: Raw HTML content.
-
-        Returns:
-            Cleaned plain text.
-        """
-        soup = BeautifulSoup(html, "lxml")
-
-        # Remove script and style elements
-        for element in soup(["script", "style", "meta", "link"]):
-            element.decompose()
-
-        text = soup.get_text(separator="\n")
-
-        # Collapse excessive whitespace
-        lines = [line.strip() for line in text.splitlines()]
-        text = "\n".join(line for line in lines if line)
-
-        # Collapse multiple blank lines
-        text = re.sub(r"\n{3,}", "\n\n", text)
-        return text.strip()
 
     # ------------------------------------------------------------------
     # XBRL parsing
@@ -396,7 +293,7 @@ class SECEdgarLoader(BaseLoader):
         Returns:
             List of :class:`XBRLFact` objects.
         """
-        self._rate_limit()
+        sec_rate_limit()
         url = f"{EDGAR_XBRL_URL}/companyfacts/CIK{cik}.json"
         resp = requests.get(url, headers=self._headers(), timeout=30)
         resp.raise_for_status()
@@ -455,7 +352,7 @@ class SECEdgarLoader(BaseLoader):
         Returns:
             List of Document objects, one per exhibit.
         """
-        self._rate_limit()
+        sec_rate_limit()
         index_url = meta.filing_index_url
         resp = requests.get(index_url, headers=self._headers(), timeout=30)
         if resp.status_code != 200:
@@ -482,11 +379,11 @@ class SECEdgarLoader(BaseLoader):
 
             exhibit_name = cells[2].get_text(strip=True)
 
-            self._rate_limit()
+            sec_rate_limit()
             try:
                 ex_resp = requests.get(href, headers=self._headers(), timeout=60)
                 ex_resp.raise_for_status()
-                content = self._clean_html(ex_resp.text) if "html" in ex_resp.headers.get(
+                content = clean_html(ex_resp.text) if "html" in ex_resp.headers.get(
                     "Content-Type", ""
                 ) else ex_resp.text
             except requests.RequestException as e:
@@ -570,13 +467,13 @@ class SECEdgarLoader(BaseLoader):
                         e,
                     )
 
-    async def alazy_load(self) -> Iterator[Document]:
+    async def alazy_load(self) -> AsyncIterator[Document]:
         """Async lazy load SEC filings.
 
         This implementation uses asyncio to concurrently fetch filing content.
 
-        Returns:
-            An iterator of Document objects.
+        Yields:
+            Document objects with filing content and rich metadata.
         """
         cik = self._resolve_cik()
         filings = self._get_filing_metadata_list(cik)
@@ -609,7 +506,7 @@ class SECEdgarLoader(BaseLoader):
                         content_type = resp.headers.get("Content-Type", "")
 
                     if "html" in content_type or raw.strip().startswith("<"):
-                        content = self._clean_html(raw)
+                        content = clean_html(raw)
                     else:
                         content = raw
 

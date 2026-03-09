@@ -12,8 +12,11 @@ from langchain_fsi.document_loaders.sec_edgar import (
     SECEdgarLoader,
     FilingMetadata,
     XBRLFact,
+)
+from langchain_fsi._edgar_utils import (
     EDGAR_COMPANY_TICKERS_URL,
     EDGAR_SUBMISSIONS_URL,
+    clean_html,
 )
 
 
@@ -95,8 +98,18 @@ MOCK_XBRL_JSON = {
 
 @pytest.fixture
 def mock_responses():
-    """Set up mocked HTTP responses."""
-    with patch("langchain_fsi.document_loaders.sec_edgar.requests") as mock_req:
+    """Set up mocked HTTP responses.
+
+    Patches ``requests`` in both the sec_edgar module (for direct calls like
+    _fetch_filing_content) and the _edgar_utils module (for shared helpers like
+    resolve_cik and fetch_submissions).  Both patches share the same mock so
+    tests can configure ``mock.get`` once.
+    """
+    with (
+        patch("langchain_fsi.document_loaders.sec_edgar.requests") as mock_req,
+        patch("langchain_fsi._edgar_utils.requests", mock_req),
+        patch("langchain_fsi._edgar_utils.time.sleep"),
+    ):
         yield mock_req
 
 
@@ -109,8 +122,6 @@ def loader():
         num_filings=2,
         user_agent="test/1.0 test@test.com",
     )
-    # Disable rate limiting for tests
-    l._rate_limit = lambda: None
     return l
 
 
@@ -168,7 +179,7 @@ class TestCIKResolution:
         mock_responses.get.return_value = mock_resp
 
         loader = SECEdgarLoader(ticker="AAPL")
-        loader._rate_limit = lambda: None
+
         cik = loader._resolve_cik()
         assert cik == "0000320193"
 
@@ -179,7 +190,7 @@ class TestCIKResolution:
         mock_responses.get.return_value = mock_resp
 
         loader = SECEdgarLoader(ticker="INVALID")
-        loader._rate_limit = lambda: None
+
         with pytest.raises(ValueError, match="not found"):
             loader._resolve_cik()
 
@@ -198,7 +209,7 @@ class TestFilingMetadataRetrieval:
         mock_responses.get.return_value = mock_resp
 
         loader = SECEdgarLoader(cik="0000320193", filing_type="10-K", num_filings=2)
-        loader._rate_limit = lambda: None
+
         filings = loader._get_filing_metadata_list("0000320193")
 
         assert len(filings) == 2
@@ -219,7 +230,7 @@ class TestFilingMetadataRetrieval:
             num_filings=10,
             start_date="2024-01-01",
         )
-        loader._rate_limit = lambda: None
+
         filings = loader._get_filing_metadata_list("0000320193")
 
         assert len(filings) == 1
@@ -248,20 +259,20 @@ class TestHTMLCleaning:
 
     def test_clean_html_removes_tags(self):
         html = "<html><body><p>Hello</p><p>World</p></body></html>"
-        result = SECEdgarLoader._clean_html(html)
+        result = clean_html(html)
         assert "Hello" in result
         assert "World" in result
         assert "<p>" not in result
 
     def test_clean_html_removes_scripts(self):
         html = "<html><script>alert('x')</script><body>Content</body></html>"
-        result = SECEdgarLoader._clean_html(html)
+        result = clean_html(html)
         assert "alert" not in result
         assert "Content" in result
 
     def test_clean_html_collapses_whitespace(self):
         html = "<html><body><p>A</p><br><br><br><br><p>B</p></body></html>"
-        result = SECEdgarLoader._clean_html(html)
+        result = clean_html(html)
         assert "\n\n\n" not in result
 
 
@@ -335,7 +346,7 @@ class TestLazyLoad:
             filing_type="10-K",
             num_filings=2,
         )
-        loader._rate_limit = lambda: None
+
 
         docs = list(loader.lazy_load())
         assert len(docs) == 2
@@ -364,7 +375,7 @@ class TestLazyLoad:
         mock_responses.get.side_effect = [tickers_resp, submissions_resp]
 
         loader = SECEdgarLoader(ticker="AAPL", filing_type="10-K")
-        loader._rate_limit = lambda: None
+
 
         docs = list(loader.lazy_load())
         assert len(docs) == 0

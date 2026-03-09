@@ -23,22 +23,27 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import time
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 
 import aiohttp
 import requests
-from bs4 import BeautifulSoup
 from langchain_core.documents import Document
 from langchain_core.document_loaders import BaseLoader
 from pydantic import BaseModel, Field
 
-logger = logging.getLogger(__name__)
+from langchain_fsi._edgar_utils import (
+    EDGAR_ARCHIVES_URL,
+    SEC_RATE_LIMIT_DELAY,
+    build_filing_url,
+    build_headers,
+    clean_html,
+    fetch_submissions,
+    resolve_cik,
+    sec_rate_limit,
+    validate_sec_identifier,
+)
 
-EDGAR_SUBMISSIONS_URL = "https://data.sec.gov/submissions"
-EDGAR_ARCHIVES_URL = "https://www.sec.gov/Archives/edgar/data"
-EDGAR_COMPANY_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
-SEC_RATE_LIMIT_DELAY = 0.12
+logger = logging.getLogger(__name__)
 
 # Patterns for identifying transcript structure
 SPEAKER_PATTERN = re.compile(
@@ -123,10 +128,7 @@ class EarningsCallTranscriptLoader(BaseLoader):
         segment_transcripts: bool = True,
         filing_types: Optional[List[str]] = None,
     ) -> None:
-        if not any([ticker, cik, company_name]):
-            raise ValueError(
-                "At least one of 'ticker', 'cik', or 'company_name' must be provided."
-            )
+        validate_sec_identifier(ticker, cik, company_name)
         self.ticker = ticker
         self.cik = cik
         self.company_name = company_name
@@ -136,29 +138,16 @@ class EarningsCallTranscriptLoader(BaseLoader):
         self.filing_types = filing_types or ["8-K", "FWP"]
 
     def _headers(self) -> Dict[str, str]:
-        return {"User-Agent": self.user_agent, "Accept": "application/json"}
-
-    def _rate_limit(self) -> None:
-        time.sleep(SEC_RATE_LIMIT_DELAY)
+        return build_headers(self.user_agent)
 
     def _resolve_cik(self) -> str:
-        """Resolve CIK from ticker or company name."""
-        if self.cik:
-            return self.cik.lstrip("0").zfill(10)
-
-        if self.ticker:
-            self._rate_limit()
-            resp = requests.get(
-                EDGAR_COMPANY_TICKERS_URL, headers=self._headers(), timeout=30
-            )
-            resp.raise_for_status()
-            ticker_upper = self.ticker.upper()
-            for entry in resp.json().values():
-                if entry.get("ticker", "").upper() == ticker_upper:
-                    return str(entry["cik_str"]).zfill(10)
-            raise ValueError(f"Ticker '{self.ticker}' not found.")
-
-        raise ValueError("Cannot resolve CIK without ticker or CIK.")
+        """Resolve CIK from ticker, CIK, or company name."""
+        return resolve_cik(
+            ticker=self.ticker,
+            cik=self.cik,
+            company_name=self.company_name,
+            user_agent=self.user_agent,
+        )
 
     def _get_transcript_filings(self, cik: str) -> List[Dict[str, str]]:
         """Find filings likely containing earnings call transcripts.
@@ -169,11 +158,7 @@ class EarningsCallTranscriptLoader(BaseLoader):
         Returns:
             List of dicts with filing info (accession, url, date, etc.).
         """
-        self._rate_limit()
-        url = f"{EDGAR_SUBMISSIONS_URL}/CIK{cik}.json"
-        resp = requests.get(url, headers=self._headers(), timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
+        data = fetch_submissions(cik, self.user_agent)
 
         company_name = data.get("name", "")
         recent = data.get("filings", {}).get("recent", {})
@@ -203,7 +188,6 @@ class EarningsCallTranscriptLoader(BaseLoader):
                 continue
 
             accession = accessions[i] if i < len(accessions) else ""
-            accession_no_dash = accession.replace("-", "")
             primary_doc = primary_docs[i] if i < len(primary_docs) else ""
 
             results.append({
@@ -211,10 +195,7 @@ class EarningsCallTranscriptLoader(BaseLoader):
                 "date": dates[i] if i < len(dates) else "",
                 "form": form,
                 "company_name": company_name,
-                "url": (
-                    f"{EDGAR_ARCHIVES_URL}/{cik.lstrip('0')}"
-                    f"/{accession_no_dash}/{primary_doc}"
-                ),
+                "url": build_filing_url(cik, accession, primary_doc),
             })
 
             if len(results) >= self.num_transcripts:
@@ -224,19 +205,13 @@ class EarningsCallTranscriptLoader(BaseLoader):
 
     def _fetch_and_clean(self, url: str) -> str:
         """Fetch a filing document and clean HTML."""
-        self._rate_limit()
+        sec_rate_limit()
         resp = requests.get(url, headers={**self._headers(), "Accept": "*/*"}, timeout=60)
         resp.raise_for_status()
 
         raw = resp.text
         if raw.strip().startswith("<"):
-            soup = BeautifulSoup(raw, "lxml")
-            for el in soup(["script", "style", "meta", "link"]):
-                el.decompose()
-            text = soup.get_text(separator="\n")
-            lines = [line.strip() for line in text.splitlines()]
-            text = "\n".join(line for line in lines if line)
-            return re.sub(r"\n{3,}", "\n\n", text).strip()
+            return clean_html(raw)
         return raw
 
     def _detect_qa_start(self, text: str) -> int:
@@ -396,11 +371,11 @@ class EarningsCallTranscriptLoader(BaseLoader):
                     metadata=base_metadata,
                 )
 
-    async def alazy_load(self) -> Iterator[Document]:
+    async def alazy_load(self) -> AsyncIterator[Document]:
         """Async lazy load earnings call transcripts.
 
-        Returns:
-            Iterator of Document objects.
+        Yields:
+            Document objects with transcript content and metadata.
         """
         cik = self._resolve_cik()
         filings = self._get_transcript_filings(cik)
@@ -423,13 +398,7 @@ class EarningsCallTranscriptLoader(BaseLoader):
                     continue
 
                 if raw.strip().startswith("<"):
-                    soup = BeautifulSoup(raw, "lxml")
-                    for el in soup(["script", "style"]):
-                        el.decompose()
-                    text = soup.get_text(separator="\n")
-                    lines = [ln.strip() for ln in text.splitlines()]
-                    text = "\n".join(ln for ln in lines if ln)
-                    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+                    text = clean_html(raw)
                 else:
                     text = raw
 

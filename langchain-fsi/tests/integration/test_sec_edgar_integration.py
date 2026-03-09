@@ -116,6 +116,23 @@ MOCK_XBRL = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _disable_rate_limit():
+    """Disable SEC rate limiting for all integration tests."""
+    with patch("langchain_fsi._edgar_utils.time.sleep"):
+        yield
+
+
+@pytest.fixture
+def mock_requests():
+    """Patch requests in both sec_edgar and _edgar_utils modules."""
+    with (
+        patch("langchain_fsi.document_loaders.sec_edgar.requests") as mock_req,
+        patch("langchain_fsi._edgar_utils.requests", mock_req),
+    ):
+        yield mock_req
+
+
 @pytest.mark.integration
 class TestSECEdgarIntegration:
     """Integration tests that simulate full SEC EDGAR workflows."""
@@ -137,16 +154,14 @@ class TestSECEdgarIntegration:
 
         return [tickers_resp, submissions_resp, filing_resp, filing_resp]
 
-    @patch("langchain_fsi.document_loaders.sec_edgar.requests")
-    def test_full_load_by_ticker(self, mock_req):
-        mock_req.get.side_effect = self._setup_mocks(mock_req)
+    def test_full_load_by_ticker(self, mock_requests):
+        mock_requests.get.side_effect = self._setup_mocks(mock_requests)
 
         loader = SECEdgarLoader(
             ticker="AAPL",
             filing_type="10-K",
             num_filings=1,
         )
-        loader._rate_limit = lambda: None
 
         docs = loader.load()
         assert len(docs) == 1
@@ -162,8 +177,7 @@ class TestSECEdgarIntegration:
         assert doc.metadata["period_of_report"] == "2024-09-28"
         assert doc.metadata["source"].startswith("https://")
 
-    @patch("langchain_fsi.document_loaders.sec_edgar.requests")
-    def test_full_load_by_cik(self, mock_req):
+    def test_full_load_by_cik(self, mock_requests):
         submissions_resp = MagicMock()
         submissions_resp.json.return_value = MOCK_APPLE_SUBMISSIONS
         submissions_resp.raise_for_status.return_value = None
@@ -173,21 +187,19 @@ class TestSECEdgarIntegration:
         filing_resp.headers = {"Content-Type": "text/html"}
         filing_resp.raise_for_status.return_value = None
 
-        mock_req.get.side_effect = [submissions_resp, filing_resp]
+        mock_requests.get.side_effect = [submissions_resp, filing_resp]
 
         loader = SECEdgarLoader(
             cik="0000320193",
             filing_type="10-K",
             num_filings=1,
         )
-        loader._rate_limit = lambda: None
 
         docs = loader.load()
         assert len(docs) == 1
         assert "Apple" in docs[0].page_content
 
-    @patch("langchain_fsi.document_loaders.sec_edgar.requests")
-    def test_load_with_xbrl(self, mock_req):
+    def test_load_with_xbrl(self, mock_requests):
         tickers_resp = MagicMock()
         tickers_resp.json.return_value = MOCK_TICKERS
         tickers_resp.raise_for_status.return_value = None
@@ -205,7 +217,7 @@ class TestSECEdgarIntegration:
         filing_resp.headers = {"Content-Type": "text/html"}
         filing_resp.raise_for_status.return_value = None
 
-        mock_req.get.side_effect = [tickers_resp, submissions_resp, xbrl_resp, filing_resp]
+        mock_requests.get.side_effect = [tickers_resp, submissions_resp, xbrl_resp, filing_resp]
 
         loader = SECEdgarLoader(
             ticker="AAPL",
@@ -213,15 +225,13 @@ class TestSECEdgarIntegration:
             num_filings=1,
             parse_xbrl=True,
         )
-        loader._rate_limit = lambda: None
 
         docs = loader.load()
         assert len(docs) == 1
         assert "XBRL STRUCTURED DATA" in docs[0].page_content
         assert "xbrl_fact_count" in docs[0].metadata
 
-    @patch("langchain_fsi.document_loaders.sec_edgar.requests")
-    def test_load_10q_with_date_filter(self, mock_req):
+    def test_load_10q_with_date_filter(self, mock_requests):
         submissions_resp = MagicMock()
         submissions_resp.json.return_value = MOCK_APPLE_SUBMISSIONS
         submissions_resp.raise_for_status.return_value = None
@@ -231,7 +241,7 @@ class TestSECEdgarIntegration:
         filing_resp.headers = {"Content-Type": "text/html"}
         filing_resp.raise_for_status.return_value = None
 
-        mock_req.get.side_effect = [submissions_resp, filing_resp, filing_resp, filing_resp]
+        mock_requests.get.side_effect = [submissions_resp, filing_resp, filing_resp, filing_resp]
 
         loader = SECEdgarLoader(
             cik="0000320193",
@@ -240,7 +250,6 @@ class TestSECEdgarIntegration:
             start_date="2024-01-01",
             end_date="2024-12-31",
         )
-        loader._rate_limit = lambda: None
 
         docs = loader.load()
         assert len(docs) == 3  # Only Q1, Q2, Q3 of 2024
@@ -248,8 +257,7 @@ class TestSECEdgarIntegration:
             assert doc.metadata["filing_date"] >= "2024-01-01"
             assert doc.metadata["filing_date"] <= "2024-12-31"
 
-    @patch("langchain_fsi.document_loaders.sec_edgar.requests")
-    def test_html_cleaning_preserves_content(self, mock_req):
+    def test_html_cleaning_preserves_content(self, mock_requests):
         submissions_resp = MagicMock()
         submissions_resp.json.return_value = MOCK_APPLE_SUBMISSIONS
         submissions_resp.raise_for_status.return_value = None
@@ -259,14 +267,13 @@ class TestSECEdgarIntegration:
         filing_resp.headers = {"Content-Type": "text/html"}
         filing_resp.raise_for_status.return_value = None
 
-        mock_req.get.side_effect = [submissions_resp, filing_resp]
+        mock_requests.get.side_effect = [submissions_resp, filing_resp]
 
         loader = SECEdgarLoader(
             cik="0000320193",
             filing_type="10-K",
             num_filings=1,
         )
-        loader._rate_limit = lambda: None
 
         docs = loader.load()
         content = docs[0].page_content

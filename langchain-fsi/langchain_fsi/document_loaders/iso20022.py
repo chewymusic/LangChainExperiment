@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
 from xml.etree import ElementTree as ET
 
 from langchain_core.documents import Document
@@ -334,17 +334,18 @@ class ISO20022MessageLoader(BaseLoader):
 
         if self.file_path:
             path = Path(self.file_path)
-            if not path.exists():
+            try:
+                sources.append((path.read_text(encoding="utf-8"), str(path)))
+            except FileNotFoundError:
                 raise FileNotFoundError(f"File not found: {self.file_path}")
-            sources.append((path.read_text(encoding="utf-8"), str(path)))
 
         if self.file_paths:
             for fp in self.file_paths:
                 path = Path(fp)
-                if not path.exists():
+                try:
+                    sources.append((path.read_text(encoding="utf-8"), str(path)))
+                except FileNotFoundError:
                     logger.warning("File not found, skipping: %s", fp)
-                    continue
-                sources.append((path.read_text(encoding="utf-8"), str(path)))
 
         for xml_str, source in sources:
             try:
@@ -355,7 +356,7 @@ class ISO20022MessageLoader(BaseLoader):
             except Exception as e:
                 logger.error("Error processing %s: %s", source, e)
 
-    async def alazy_load(self) -> Iterator[Document]:
+    async def alazy_load(self) -> AsyncIterator[Document]:
         """Async lazy load — delegates to sync since file I/O is local."""
         for doc in self.lazy_load():
             yield doc
